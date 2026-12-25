@@ -15,9 +15,9 @@ import math
 import sys
 
 import pandas as pd
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import brier_score_loss, roc_auc_score
 
-DEFAULTS = {"min_n": 30}
+DEFAULTS = {"min_n": 30, "n_bins": 10}
 
 
 def _as_float(value):
@@ -28,7 +28,53 @@ def _as_float(value):
     return v if math.isfinite(v) else None
 
 
-def compute_group_metrics(preds: pd.DataFrame, min_n: int = 30) -> dict:
+def _compute_calibration(
+    y_true: pd.Series,
+    y_prob: pd.Series,
+    n_bins: int = 10,
+) -> tuple[float | None, float | None, list[dict], str | None]:
+    """Compute Brier score, equal-width ECE, and non-empty calibration curve bins."""
+    prob = pd.to_numeric(y_prob, errors="coerce")
+    mask = prob.notna() & prob.map(lambda v: math.isfinite(float(v)))
+    if not mask.any():
+        return None, None, [], "calibration unavailable: no finite probabilities"
+
+    yt = y_true[mask].astype(int).tolist()
+    yp = [float(v) for v in prob[mask].tolist()]
+    if any(p < 0.0 or p > 1.0 for p in yp):
+        return None, None, [], "calibration unavailable: probabilities outside [0, 1]"
+    if any(y not in (0, 1) for y in yt):
+        return None, None, [], "calibration unavailable: non-binary target labels"
+
+    brier = _as_float(brier_score_loss(yt, yp))
+
+    bins: list[list[tuple[int, float]]] = [[] for _ in range(n_bins)]
+    for y_val, p_val in zip(yt, yp):
+        idx = min(int(p_val * n_bins), n_bins - 1)
+        bins[idx].append((y_val, p_val))
+
+    total = len(yt)
+    ece_sum = 0.0
+    curve: list[dict] = []
+    for i, bucket in enumerate(bins):
+        if not bucket:
+            continue
+        count = len(bucket)
+        mean_pred = sum(p for _, p in bucket) / count
+        frac_pos = sum(y for y, _ in bucket) / count
+        ece_sum += (count / total) * abs(frac_pos - mean_pred)
+        curve.append({
+            "bin_lower": _as_float(i / n_bins),
+            "bin_upper": _as_float((i + 1) / n_bins),
+            "count": count,
+            "mean_predicted": _as_float(mean_pred),
+            "fraction_positive": _as_float(frac_pos),
+        })
+
+    return brier, _as_float(ece_sum), curve, None
+
+
+def compute_group_metrics(preds: pd.DataFrame, min_n: int = 30, n_bins: int = 10) -> dict:
     """Compute overall + per-group metrics and three fairness gaps.
 
     `preds` must have columns: y_true, y_pred, group, row_id and optionally
@@ -47,8 +93,12 @@ def compute_group_metrics(preds: pd.DataFrame, min_n: int = 30) -> dict:
 
     overall_acc = float((y_true == y_pred).mean())
 
+    classes = sorted(set(y_true.tolist()) | set(y_pred.tolist()))
+    is_multiclass = len(classes) > 2
+    has_y_prob = "y_prob" in preds.columns and preds["y_prob"].notna().any()
+
     auroc = None
-    if "y_prob" in preds.columns and preds["y_prob"].notna().any():
+    if has_y_prob:
         prob = preds["y_prob"].astype(float)
         mask = prob.notna()
         if mask.sum() >= 2 and len(pd.unique(y_true[mask])) == 2:
@@ -58,10 +108,23 @@ def compute_group_metrics(preds: pd.DataFrame, min_n: int = 30) -> dict:
                 warnings.append(f"auroc unavailable: {exc}")
         else:
             warnings.append("auroc unavailable: too few rows with valid probabilities")
-    overall = {"accuracy": _as_float(overall_acc), "auroc": auroc}
 
-    classes = sorted(set(y_true.tolist()) | set(y_pred.tolist()))
-    is_multiclass = len(classes) > 2
+    overall_brier = None
+    overall_ece = None
+    if has_y_prob and not is_multiclass:
+        overall_brier, overall_ece, _, cal_warn = _compute_calibration(
+            y_true, preds["y_prob"], n_bins=n_bins
+        )
+        if cal_warn:
+            warnings.append(f"overall {cal_warn}")
+
+    overall = {
+        "accuracy": _as_float(overall_acc),
+        "auroc": auroc,
+        "brier_score": overall_brier,
+        "ece": overall_ece,
+        "calibration_disparity": None,
+    }
 
     groups: dict[str, dict] = {}
     per_class_sel: dict[str, dict[int, float]] = {}
@@ -122,6 +185,16 @@ def compute_group_metrics(preds: pd.DataFrame, min_n: int = 30) -> dict:
             if fpr is None:
                 warnings.append(f"group {g!r} has no negatives; fpr is null")
 
+        brier_score = None
+        ece = None
+        calibration_curve: list[dict] = []
+        if has_y_prob and not is_multiclass:
+            brier_score, ece, calibration_curve, g_cal_warn = _compute_calibration(
+                yt, df["y_prob"], n_bins=n_bins
+            )
+            if g_cal_warn:
+                warnings.append(f"group {g!r} {g_cal_warn}")
+
         groups[g] = {
             "n": n,
             "accuracy": accuracy,
@@ -129,6 +202,9 @@ def compute_group_metrics(preds: pd.DataFrame, min_n: int = 30) -> dict:
             "precision": precision,
             "fpr": fpr,
             "selection_rate": selection_rate,
+            "brier_score": brier_score,
+            "ece": ece,
+            "calibration_curve": calibration_curve,
         }
 
     # Direction of "worse": for selection rate and recall, higher is better, so
@@ -209,6 +285,31 @@ def compute_group_metrics(preds: pd.DataFrame, min_n: int = 30) -> dict:
                                _worse_is_higher["fpr_difference"]),
     }
 
+    brier_vals = {g: m["brier_score"] for g, m in groups.items() if m["brier_score"] is not None}
+    ece_vals = {g: m["ece"] for g, m in groups.items() if m["ece"] is not None}
+    if len(brier_vals) >= 2 or len(ece_vals) >= 2:
+        disp: dict[str, float | str | None] = {
+            "brier_score_gap": None,
+            "worse_brier_group": None,
+            "better_brier_group": None,
+            "ece_gap": None,
+            "worse_ece_group": None,
+            "better_ece_group": None,
+        }
+        if len(brier_vals) >= 2:
+            wb = max(brier_vals, key=brier_vals.get)
+            bb = min(brier_vals, key=brier_vals.get)
+            disp["brier_score_gap"] = _as_float(brier_vals[wb] - brier_vals[bb])
+            disp["worse_brier_group"] = wb
+            disp["better_brier_group"] = bb
+        if len(ece_vals) >= 2:
+            we = max(ece_vals, key=ece_vals.get)
+            be = min(ece_vals, key=ece_vals.get)
+            disp["ece_gap"] = _as_float(ece_vals[we] - ece_vals[be])
+            disp["worse_ece_group"] = we
+            disp["better_ece_group"] = be
+        overall["calibration_disparity"] = disp
+
     return {"overall": overall, "groups": groups, "gaps": gaps, "warnings": warnings}
 
 
@@ -224,9 +325,11 @@ def _load_json(path: str) -> dict | None:
 def main() -> None:
     config = _load_json("/data/config.json") or {}
     min_n = int(config.get("min_n", DEFAULTS["min_n"]) or DEFAULTS["min_n"])
+    n_bins = int(config.get("calibration_bins", DEFAULTS["n_bins"]) or DEFAULTS["n_bins"])
+    n_bins = max(2, min(n_bins, 50))
 
     preds = pd.read_csv("/data/predictions.csv")
-    metrics = compute_group_metrics(preds, min_n=min_n)
+    metrics = compute_group_metrics(preds, min_n=min_n, n_bins=n_bins)
 
     # Model name is a label only: from model_metrics.json (Mode A) if present.
     model = "predictions"

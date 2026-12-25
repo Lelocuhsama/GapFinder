@@ -333,3 +333,123 @@ class TestMulticlassMetrics:
         gm = json.loads(res.files["group_metrics.json"])
         assert gm["groups"]["A"]["recall"] is not None
         assert gm["gaps"]["equal_opportunity"]["gap"] is not None
+
+
+class TestCalibrationMetrics:
+    def test_brier_score_matches_sklearn_per_group_and_overall(self):
+        from sklearn.metrics import brier_score_loss
+
+        dat = make_synthetic(n_rows=600, seed=13)
+        preds = make_predictions(
+            dat["group"].to_numpy(), dat["target"].to_numpy(),
+            recall_a=0.88, recall_b=0.65, fpr=0.10, seed=4,
+        )
+        out = GM.compute_group_metrics(preds)
+        expected_overall = brier_score_loss(preds["y_true"], preds["y_prob"])
+        assert_close(out["overall"]["brier_score"], expected_overall)
+        for g, df in preds.groupby("group", sort=True):
+            expected_g = brier_score_loss(df["y_true"], df["y_prob"])
+            assert_close(out["groups"][g]["brier_score"], expected_g)
+            assert 0.0 <= out["groups"][g]["ece"] <= 1.0
+            assert sum(pt["count"] for pt in out["groups"][g]["calibration_curve"]) == len(df)
+
+    def test_ece_and_curve_bins_hand_calculated(self):
+        # 2 equal-width bins: [0.0, 0.5) and [0.5, 1.0]
+        # Bin 0: (y=0, p=0.2), (y=1, p=0.4) -> mean_pred=0.3, frac_pos=0.5, |diff|=0.2
+        # Bin 1: (y=1, p=0.8), (y=1, p=1.0) -> mean_pred=0.9, frac_pos=1.0, |diff|=0.1
+        # ECE = 0.5 * 0.2 + 0.5 * 0.1 = 0.15
+        preds = pd.DataFrame(
+            {
+                "y_true": [0, 1, 1, 1],
+                "y_pred": [0, 0, 1, 1],
+                "y_prob": [0.2, 0.4, 0.8, 1.0],
+                "group": ["A", "A", "A", "A"],
+                "row_id": [0, 1, 2, 3],
+            }
+        )
+        out = GM.compute_group_metrics(preds, min_n=1, n_bins=2)
+        ga = out["groups"]["A"]
+        assert ga["ece"] == pytest.approx(0.15)
+        assert ga["calibration_curve"] == [
+            {
+                "bin_lower": 0.0,
+                "bin_upper": 0.5,
+                "count": 2,
+                "mean_predicted": pytest.approx(0.3),
+                "fraction_positive": pytest.approx(0.5),
+            },
+            {
+                "bin_lower": 0.5,
+                "bin_upper": 1.0,
+                "count": 2,
+                "mean_predicted": pytest.approx(0.9),
+                "fraction_positive": pytest.approx(1.0),
+            },
+        ]
+        # Single group -> calibration disparity is not computed
+        assert out["overall"]["calibration_disparity"] is None
+
+    def test_calibration_disparity_identifies_worse_group(self):
+        # Group A: well-calibrated (p=0.9 for 1, p=0.1 for 0 -> Brier=0.01, ECE=0.1)
+        # Group B: miscalibrated (p=0.2 for 1, p=0.8 for 0 -> Brier=0.64, ECE=0.8)
+        preds = pd.DataFrame(
+            {
+                "y_true": [0, 1, 0, 1],
+                "y_pred": [0, 1, 1, 0],
+                "y_prob": [0.1, 0.9, 0.8, 0.2],
+                "group": ["A", "A", "B", "B"],
+                "row_id": [0, 1, 2, 3],
+            }
+        )
+        out = GM.compute_group_metrics(preds, min_n=1, n_bins=10)
+        disp = out["overall"]["calibration_disparity"]
+        assert disp is not None
+        assert disp["worse_brier_group"] == "B"
+        assert disp["better_brier_group"] == "A"
+        assert disp["brier_score_gap"] == pytest.approx(0.63)
+        assert disp["worse_ece_group"] == "B"
+        assert disp["better_ece_group"] == "A"
+        assert disp["ece_gap"] == pytest.approx(0.70)
+
+    def test_calibration_null_when_y_prob_missing_or_out_of_range(self):
+        no_prob = pd.DataFrame(
+            {
+                "y_true": [0, 1, 0, 1],
+                "y_pred": [0, 1, 0, 1],
+                "group": ["A", "A", "B", "B"],
+                "row_id": [0, 1, 2, 3],
+            }
+        )
+        out = GM.compute_group_metrics(no_prob, min_n=1)
+        assert out["overall"]["brier_score"] is None
+        assert out["overall"]["ece"] is None
+        assert out["overall"]["calibration_disparity"] is None
+        assert out["groups"]["A"]["calibration_curve"] == []
+
+        bad_prob = no_prob.assign(y_prob=[-0.1, 0.5, 0.5, 1.2])
+        out_bad = GM.compute_group_metrics(bad_prob, min_n=1)
+        assert out_bad["overall"]["brier_score"] is None
+        assert out_bad["overall"]["ece"] is None
+        assert any("outside [0, 1]" in w for w in out_bad["warnings"])
+        buf = json.dumps(out_bad)
+        assert "NaN" not in buf and "Infinity" not in buf
+
+    def test_calibration_curve_chart_helper(self, tmp_path):
+        from reporting.charts import calibration_curve_chart
+
+        preds = pd.DataFrame(
+            {
+                "y_true": [0, 1, 0, 1],
+                "y_pred": [0, 1, 1, 0],
+                "y_prob": [0.1, 0.9, 0.8, 0.2],
+                "group": ["A", "A", "B", "B"],
+                "row_id": [0, 1, 2, 3],
+            }
+        )
+        out = GM.compute_group_metrics(preds, min_n=1, n_bins=5)
+        png = tmp_path / "calibration.png"
+        calibration_curve_chart(out, str(png))
+        assert png.exists() and png.stat().st_size > 0
+
+        with pytest.raises(ValueError, match="no calibration curve data"):
+            calibration_curve_chart({"groups": {"A": {"calibration_curve": []}}}, str(png))
