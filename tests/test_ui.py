@@ -323,3 +323,165 @@ class TestNonDisruptiveDownloads:
         script = Path(__file__).with_name("check_download_state.cjs")
         result = subprocess.run([node, str(script)], capture_output=True, text=True, timeout=15)
         assert result.returncode == 0, result.stdout + result.stderr
+
+
+class TestSuggestSchema:
+    def test_empty_and_single_row_dataframes(self):
+        import pandas as pd
+
+        empty = app.suggest_schema(pd.DataFrame())
+        assert empty == {
+            "target": None,
+            "sensitive": None,
+            "target_candidates": [],
+            "sensitive_candidates": [],
+            "exclude_columns": [],
+            "reasons": {},
+        }
+
+        one_row = pd.DataFrame({"target": [1], "sex": ["F"], "user_id": [1]})
+        res = app.suggest_schema(one_row)
+        assert res["target"] is None
+        assert res["sensitive"] is None
+        assert res["exclude_columns"] == []
+
+    def test_detects_target_sensitive_and_excludes_ids(self):
+        import pandas as pd
+
+        n = 12
+        df = pd.DataFrame(
+            {
+                "user_id": list(range(1, n + 1)),
+                "email": [f"SYNTHETIC_CELL_{i}@example.invalid" for i in range(n)],
+                "amount": [100.5 + i * 12.25 for i in range(n)],
+                "race": ["A", "B", "C"] * 4,
+                "sex": ["F", "M"] * 6,
+                "age_group": ["18-30", "31-50", "51+"] * 4,
+                "target_id": [f"t-{i}" for i in range(n)],
+                "loan_default": [0, 1] * 6,
+                "default": [1, 0] * 6,
+                "constant_col": ["same"] * n,
+                "all_null": [None] * n,
+            }
+        )
+        res = app.suggest_schema(df)
+        assert res["target"] == "default"
+        assert res["target_candidates"] == ["default", "loan_default"]
+        assert res["sensitive"] == "race"
+        assert res["sensitive_candidates"] == ["race", "sex", "age_group"]
+        assert set(res["exclude_columns"]) == {"user_id", "email", "target_id"}
+        assert "amount" not in res["exclude_columns"]
+        assert "constant_col" not in res["exclude_columns"]
+        assert "all_null" not in res["exclude_columns"]
+        assert "SYNTHETIC_CELL_" not in json.dumps(res)
+
+    def test_high_cardinality_demographic_and_continuous_income_not_misclassified(self):
+        import pandas as pd
+
+        n = 12
+        df = pd.DataFrame(
+            {
+                "income": [40000.5 + i * 100.25 for i in range(n)],
+                "race_description": [f"desc_{i}" for i in range(n)],
+                "ethnicity": ["G1", "G2", "G3"] * 4,
+                "outcome": ["yes", "no"] * 6,
+            }
+        )
+        res = app.suggest_schema(df)
+        assert res["target"] == "outcome"
+        assert "income" not in res["target_candidates"]
+        assert "income" not in res["exclude_columns"]
+        assert res["sensitive"] == "ethnicity"
+        assert "race_description" in res["exclude_columns"]
+        assert "race_description" not in res["sensitive_candidates"]
+
+    def test_high_cardinality_sensitive_respects_max_limit(self):
+        import pandas as pd
+
+        n = 40
+        df = pd.DataFrame(
+            {
+                "gender": [f"g{i % 12}" for i in range(n)],
+                "label": [i % 2 for i in range(n)],
+            }
+        )
+        assert app.suggest_schema(df)["sensitive"] is None
+        assert app.suggest_schema(df, max_sensitive_cardinality=12)["sensitive"] == "gender"
+
+    @pytest.mark.parametrize(
+        "filename,expected_target,expected_sensitive,expected_exclude",
+        [
+            ("credit.csv", "default", "sex", ["row_id"]),
+            ("toy.csv", "target", "group", ["row_id"]),
+            ("mode_b_example.csv", "y_true", "group", []),
+        ],
+    )
+    def test_repo_sample_datasets(
+        self, filename, expected_target, expected_sensitive, expected_exclude
+    ):
+        import pandas as pd
+
+        data_path = Path(__file__).resolve().parent.parent / "data" / filename
+        df = pd.read_csv(data_path)
+        res = app.suggest_schema(df)
+        assert res["target"] == expected_target
+        assert res["sensitive"] == expected_sensitive
+        assert res["exclude_columns"] == expected_exclude
+
+    def test_web_ui_html_and_js_detector(self):
+        html_path = Path(__file__).resolve().parent.parent / "ui_server" / "static" / "index.html"
+        html = html_path.read_text(encoding="utf-8")
+        for token in (
+            'id="schema-hint"',
+            'id="target-badge"',
+            'id="sensitive-badge"',
+            "function parseCsvLine(",
+            "function detectSchema(",
+            "function readCsvSample(",
+            "auto-exclude",
+            "(suggested)",
+        ):
+            assert token in html
+
+        node = shutil.which("node")
+        if not node:
+            pytest.skip("Node.js is needed to execute the frontend schema detector check")
+        check_js = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const fs = require('node:fs');
+const html = fs.readFileSync(process.argv[1], 'utf8');
+const start = html.indexOf('const TARGET_EXACT =');
+const end = html.indexOf('function clearSelect(');
+const snippet = html.slice(start, end);
+const ctx = vm.createContext({});
+vm.runInContext(snippet, ctx);
+
+const parsed = Array.from(ctx.parseCsvLine('1,"Doe, Jane",Female,0'));
+assert.deepEqual(parsed, ['1', 'Doe, Jane', 'Female', '0']);
+
+const cols = ['row_id', 'name', 'amount', 'age_group', 'sex', 'default'];
+const rows = Array.from({ length: 12 }, (_, i) => [
+  String(i + 1),
+  `Person ${i}`,
+  (100.5 + i * 25.75).toFixed(2),
+  ['18-30', '31-50', '51+'][i % 3],
+  i % 2 === 0 ? 'Female' : 'Male',
+  String(i % 2),
+]);
+const res = ctx.detectSchema(cols, rows);
+assert.equal(res.target, 'default');
+assert.equal(res.sensitive, 'age_group');
+assert.deepEqual(Array.from(res.exclude_columns), ['row_id', 'name']);
+assert.equal(res.exclude_columns.includes('amount'), false);
+assert.equal(res.reasons.default, 'binary target name match');
+assert.equal(res.reasons.row_id, 'identifier column');
+"""
+        result = subprocess.run(
+            [node, "-e", check_js, str(html_path)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr

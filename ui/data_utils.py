@@ -8,14 +8,38 @@ importable without Streamlit.
 
 from __future__ import annotations
 
-import pandas as pd
+import re
 from pathlib import Path
+
+import pandas as pd
 
 # Columns often unsuitable as a binary audit target (free-text identifiers).
 _IGNORE_TARGET_HINTS = (
     "name", "id", "uid", "uuid", "email", "phone", "address", "ssn",
     "card", "account", "token", "url", "lastname", "firstname", "surname",
 )
+
+# Heuristic patterns for schema auto-detection in the UI.
+_TARGET_EXACT = frozenset({
+    "target", "label", "income", "default", "outcome", "y", "y_true",
+})
+_TARGET_NAME_RE = re.compile(
+    r"(?:^|[_\-\s])(target|label|income|default|outcome|y_true|y|churn|approved|admitted)(?:$|[_\-\s])",
+    re.IGNORECASE,
+)
+_SENSITIVE_EXACT = frozenset({
+    "sex", "gender", "race", "ethnicity", "age_group", "age_band",
+    "protected", "demographic", "group",
+})
+_SENSITIVE_NAME_RE = re.compile(
+    r"(?:^|[_\-\s])(sex|gender|race|ethnicity|age_group|age_band|protected|demographic|group)(?:$|[_\-\s])",
+    re.IGNORECASE,
+)
+_ID_NAME_RE = re.compile(
+    r"(?:^|[_\-\s])(row_id|id|uid|uuid|email|phone|address|ssn|name|firstname|lastname|surname|username|account|card|token|url)(?:$|[_\-\s])",
+    re.IGNORECASE,
+)
+MAX_SENSITIVE_CARDINALITY = 10
 
 MIN_GROUP_N = 30
 
@@ -270,4 +294,123 @@ def build_config(roles: dict, *, mode: str) -> dict | None:
         "target_col": roles["target"],
         "sensitive_col": roles["sensitive"],
         "exclude_columns": list(roles.get("exclude") or []),
+    }
+
+
+def _normalize_col_name(col: str) -> str:
+    return re.sub(r"[\s\-]+", "_", col.strip().lower())
+
+
+def suggest_schema(
+    df: pd.DataFrame,
+    *,
+    max_sensitive_cardinality: int = MAX_SENSITIVE_CARDINALITY,
+) -> dict:
+    """Suggest candidate target, sensitive, and exclude columns from a DataFrame.
+
+    Uses lightweight name and cardinality heuristics only; no raw cell values
+    are returned. Callers should treat suggestions as advisory defaults for the
+    user to review before running an audit.
+
+    Returns a dict with keys:
+    - ``target``: best binary target candidate name or ``None``.
+    - ``sensitive``: best low-cardinality demographic candidate name or ``None``.
+    - ``target_candidates``: ranked list of matching binary target columns.
+    - ``sensitive_candidates``: ranked list of matching sensitive columns.
+    - ``exclude_columns``: unique / identifier / high-cardinality columns.
+    - ``reasons``: mapping of suggested column name to a short rationale.
+    """
+    if df is None or len(df.columns) == 0:
+        return {
+            "target": None,
+            "sensitive": None,
+            "target_candidates": [],
+            "sensitive_candidates": [],
+            "exclude_columns": [],
+            "reasons": {},
+        }
+
+    target_scored: list[tuple[int, int, str]] = []
+    sensitive_scored: list[tuple[int, int, str]] = []
+    exclude_candidates: list[tuple[str, str]] = []
+    reasons: dict[str, str] = {}
+
+    for idx, raw_col in enumerate(df.columns):
+        col = str(raw_col)
+        norm = _normalize_col_name(col)
+        s = df[raw_col]
+        non_null = s.dropna()
+        n_non_null = int(non_null.shape[0])
+        if n_non_null == 0:
+            continue
+
+        n_unique = int(non_null.nunique())
+        unique_ratio = n_unique / n_non_null
+        is_numeric = bool(pd.api.types.is_numeric_dtype(s))
+        is_float = bool(pd.api.types.is_float_dtype(s))
+        is_id_name = bool(_ID_NAME_RE.search(col))
+        is_target_name = bool(_TARGET_NAME_RE.search(col))
+        is_sensitive_name = bool(_SENSITIVE_NAME_RE.search(col))
+
+        # Target candidates: binary columns matching target-like names, excluding IDs
+        # and demographic names.
+        if n_unique == 2 and not is_id_name and not is_sensitive_name:
+            if norm in _TARGET_EXACT:
+                target_scored.append((3, idx, col))
+            elif is_target_name:
+                target_scored.append((2, idx, col))
+
+        # Sensitive candidates: low-cardinality demographic-like columns.
+        if (
+            2 <= n_unique <= max_sensitive_cardinality
+            and not is_id_name
+            and not (n_non_null >= 5 and unique_ratio >= 0.9)
+        ):
+            if norm in _SENSITIVE_EXACT:
+                sensitive_scored.append((3, -idx, col))
+            elif is_sensitive_name:
+                sensitive_scored.append((2, -idx, col))
+
+        # Exclude candidates: identifier-named, unique non-float, or high-cardinality text columns.
+        if n_non_null >= 2 and n_unique > 2:
+            if is_id_name and (unique_ratio >= 0.8 or not is_float):
+                exclude_candidates.append((col, "identifier column"))
+            elif not is_float and n_unique == n_non_null and n_non_null >= 5:
+                exclude_candidates.append((col, "unique values across rows"))
+            elif not is_numeric and (
+                (n_non_null >= 10 and unique_ratio >= 0.9)
+                or (n_unique > 50 and unique_ratio >= 0.5)
+            ):
+                exclude_candidates.append((col, "high-cardinality text column"))
+
+    # Prefer highest score; break target ties toward later columns (common CSV layout),
+    # and sensitive ties toward earlier columns.
+    target_scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    sensitive_scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    target_candidates = [col for _, _, col in target_scored]
+    best_target = target_candidates[0] if target_candidates else None
+
+    sensitive_candidates = [col for _, _, col in sensitive_scored if col != best_target]
+    best_sensitive = sensitive_candidates[0] if sensitive_candidates else None
+
+    exclude_columns: list[str] = []
+    reserved = {c for c in (best_target, best_sensitive) if c is not None}
+    for col, reason in exclude_candidates:
+        if col not in reserved and col not in exclude_columns:
+            exclude_columns.append(col)
+            reasons[col] = reason
+
+    for col in target_candidates:
+        reasons[col] = "binary target name match"
+    for col in sensitive_candidates:
+        reasons[col] = "low-cardinality demographic name"
+
+    return {
+        "target": best_target,
+        "sensitive": best_sensitive,
+        "target_candidates": target_candidates,
+        "sensitive_candidates": sensitive_candidates,
+        "exclude_columns": exclude_columns,
+        "reasons": reasons,
     }

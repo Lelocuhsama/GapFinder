@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from .data_utils import (  # noqa: F401
     ALLOWED_EXT,
+    MAX_SENSITIVE_CARDINALITY,
     MAX_UPLOAD_MB,
     MIN_GROUP_N,
     available_metrics,
@@ -19,6 +20,7 @@ from .data_utils import (  # noqa: F401
     column_stats,
     dataset_summary,
     infer_positive_label,
+    suggest_schema,
     validate_roles,
     validate_upload,
 )

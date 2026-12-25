@@ -56,6 +56,10 @@
   .chip{border:1px solid var(--bd);border-radius:10px;padding:1px 7px;font-size:11px;background:#f3f4f6}
   .chip.r{color:var(--warn);border-color:#fcd34d}
   .chip.t{color:var(--mut)}
+  .chip.suggest{color:var(--accent);border-color:#93c5fd;background:#eff6ff;font-weight:600}
+  .lbl-row{display:flex;align-items:center;gap:6px;margin:12px 0 4px}
+  .lbl-row label{margin:0}
+  .hint{color:var(--mut);font-size:13px;margin-top:4px}
   .statgrid{display:flex;gap:12px;flex-wrap:wrap;margin:14px 0}
   .statcard{flex:1 1 140px;background:#fff;border:1px solid var(--bd);border-radius:8px;padding:12px}
   .statcard .v{font-size:22px;font-weight:700}
@@ -89,6 +93,7 @@
       <label>Dataset (CSV)</label>
       <input type="file" id="file" accept=".csv">
       <div id="fileinfo" class="sub" style="margin-top:6px"></div>
+      <div id="schema-hint" class="hint" role="status" aria-live="polite" style="display:none"></div>
 
       <label>Audit mode</label>
       <div class="row">
@@ -101,8 +106,14 @@
       </div>
 
       <div class="row">
-        <div><label>Target column</label><select id="target"></select></div>
-        <div><label>Sensitive attribute</label><select id="sensitive"></select></div>
+        <div>
+          <div class="lbl-row"><label for="target">Target column</label><span id="target-badge" class="chip suggest" style="display:none">suggested</span></div>
+          <select id="target"></select>
+        </div>
+        <div>
+          <div class="lbl-row"><label for="sensitive">Sensitive attribute</label><span id="sensitive-badge" class="chip suggest" style="display:none">suggested</span></div>
+          <select id="sensitive"></select>
+        </div>
       </div>
 
       <div id="pred-block" style="display:none">
@@ -183,40 +194,223 @@ function show(name) {
   $("crumb").textContent = {upload:"AI-powered fairness auditing",running:"Audit running",results:"Results",report:"Report"}[name];
 }
 
-function clearSelect(sel, items, emptyLabel) {
-  sel.innerHTML = "";
-  if (emptyLabel !== undefined) { const o=document.createElement("option"); o.value=""; o.textContent=emptyLabel; sel.appendChild(o); }
-  (items||[]).forEach(c => { const o=document.createElement("option"); o.value=c; o.textContent=c; sel.appendChild(o); });
+let schemaSuggestions = { target: null, sensitive: null, target_candidates: [], sensitive_candidates: [], exclude_columns: [], reasons: {} };
+
+const TARGET_EXACT = new Set(["target", "label", "income", "default", "outcome", "y", "y_true"]);
+const TARGET_NAME_RE = /(?:^|[_\-\s])(target|label|income|default|outcome|y_true|y|churn|approved|admitted)(?:$|[_\-\s])/i;
+const SENSITIVE_EXACT = new Set(["sex", "gender", "race", "ethnicity", "age_group", "age_band", "protected", "demographic", "group"]);
+const SENSITIVE_NAME_RE = /(?:^|[_\-\s])(sex|gender|race|ethnicity|age_group|age_band|protected|demographic|group)(?:$|[_\-\s])/i;
+const ID_NAME_RE = /(?:^|[_\-\s])(row_id|id|uid|uuid|email|phone|address|ssn|name|firstname|lastname|surname|username|account|card|token|url)(?:$|[_\-\s])/i;
+const MAX_SENSITIVE_CARDINALITY = 10;
+
+function parseCsvLine(line) {
+  const out = [];
+  let cur = "", inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') { cur += '"'; i++; }
+        else inQuotes = false;
+      } else cur += ch;
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      out.push(cur.trim()); cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  out.push(cur.trim());
+  return out;
 }
 
-function readHeader(file, cb) {
+function detectSchema(cols, rows) {
+  const targetScored = [], sensitiveScored = [], excludeCandidates = [], reasons = {};
+  cols.forEach((col, idx) => {
+    const norm = col.trim().toLowerCase().replace(/[\s\-]+/g, "_");
+    const values = [];
+    let numCount = 0, floatCount = 0;
+    for (const row of rows) {
+      const raw = row[idx];
+      if (raw === undefined || raw === null) continue;
+      const v = String(raw).trim();
+      if (v === "") continue;
+      values.push(v);
+      if (/^-?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(v)) {
+        numCount++;
+        if (v.includes(".") || /e/i.test(v)) floatCount++;
+      }
+    }
+    const nNonNull = values.length;
+    if (nNonNull === 0) return;
+    const nUnique = new Set(values).size;
+    const uniqueRatio = nUnique / nNonNull;
+    const isNumeric = numCount === nNonNull;
+    const isFloat = isNumeric && floatCount > 0;
+    const isId = ID_NAME_RE.test(col);
+    const isTarget = TARGET_NAME_RE.test(col);
+    const isSensitive = SENSITIVE_NAME_RE.test(col);
+
+    if (nUnique === 2 && !isId && !isSensitive) {
+      if (TARGET_EXACT.has(norm)) targetScored.push([3, idx, col]);
+      else if (isTarget) targetScored.push([2, idx, col]);
+    }
+    if (nUnique >= 2 && nUnique <= MAX_SENSITIVE_CARDINALITY && !isId && !(nNonNull >= 5 && uniqueRatio >= 0.9)) {
+      if (SENSITIVE_EXACT.has(norm)) sensitiveScored.push([3, -idx, col]);
+      else if (isSensitive) sensitiveScored.push([2, -idx, col]);
+    }
+    if (nNonNull >= 2 && nUnique > 2) {
+      if (isId && (uniqueRatio >= 0.8 || !isFloat)) excludeCandidates.push([col, "identifier column"]);
+      else if (!isFloat && nUnique === nNonNull && nNonNull >= 5) excludeCandidates.push([col, "unique values across rows"]);
+      else if (!isNumeric && ((nNonNull >= 10 && uniqueRatio >= 0.9) || (nUnique > 50 && uniqueRatio >= 0.5))) {
+        excludeCandidates.push([col, "high-cardinality text column"]);
+      }
+    }
+  });
+
+  targetScored.sort((a, b) => (b[0] - a[0]) || (b[1] - a[1]));
+  sensitiveScored.sort((a, b) => (b[0] - a[0]) || (b[1] - a[1]));
+  const targetCandidates = targetScored.map(x => x[2]);
+  const bestTarget = targetCandidates[0] || null;
+  const sensitiveCandidates = sensitiveScored.map(x => x[2]).filter(c => c !== bestTarget);
+  const bestSensitive = sensitiveCandidates[0] || null;
+  const reserved = new Set([bestTarget, bestSensitive].filter(Boolean));
+  const excludeColumns = [];
+  for (const [col, reason] of excludeCandidates) {
+    if (!reserved.has(col) && !excludeColumns.includes(col)) {
+      excludeColumns.push(col);
+      reasons[col] = reason;
+    }
+  }
+  for (const col of targetCandidates) reasons[col] = "binary target name match";
+  for (const col of sensitiveCandidates) reasons[col] = "low-cardinality demographic name";
+  return {
+    target: bestTarget,
+    sensitive: bestSensitive,
+    target_candidates: targetCandidates,
+    sensitive_candidates: sensitiveCandidates,
+    exclude_columns: excludeColumns,
+    reasons,
+  };
+}
+
+function clearSelect(sel, items, emptyLabel, suggestedSet) {
+  sel.innerHTML = "";
+  if (emptyLabel !== undefined) { const o = document.createElement("option"); o.value = ""; o.textContent = emptyLabel; sel.appendChild(o); }
+  (items || []).forEach(c => {
+    const o = document.createElement("option");
+    o.value = c;
+    o.textContent = suggestedSet && suggestedSet.has(c) ? `${c} (suggested)` : c;
+    sel.appendChild(o);
+  });
+}
+
+function updateRoleBadges() {
+  const tVal = $("target").value;
+  const sVal = $("sensitive").value;
+  const tb = $("target-badge");
+  const sb = $("sensitive-badge");
+  if (schemaSuggestions.target_candidates.includes(tVal)) {
+    tb.style.display = "";
+    tb.title = schemaSuggestions.reasons[tVal] || "Suggested target column";
+  } else {
+    tb.style.display = "none";
+  }
+  if (schemaSuggestions.sensitive_candidates.includes(sVal)) {
+    sb.style.display = "";
+    sb.title = schemaSuggestions.reasons[sVal] || "Suggested sensitive column";
+  } else {
+    sb.style.display = "none";
+  }
+}
+
+function readCsvSample(file, cb) {
+  const maxBytes = 200 * 1024;
+  const maxRows = 500;
+  const slice = file.slice ? file.slice(0, maxBytes) : file;
   const r = new FileReader();
   r.onload = () => {
-    const first = r.result.split(/\r?\n/)[0] || "";
-    cb(first.split(",").map(s => s.trim()).filter(Boolean));
+    const text = String(r.result || "");
+    const lines = text.split(/\r?\n/);
+    if (file.size > maxBytes && lines.length > 1) lines.pop();
+    const header = lines[0] || "";
+    const cols = parseCsvLine(header).filter(Boolean);
+    const rows = [];
+    for (let i = 1; i < lines.length && rows.length < maxRows; i++) {
+      if (!lines[i].trim()) continue;
+      rows.push(parseCsvLine(lines[i]));
+    }
+    cb(cols, rows);
   };
-  r.readAsText(file);
+  r.readAsText(slice);
 }
+
+$("target").addEventListener("change", updateRoleBadges);
+$("sensitive").addEventListener("change", updateRoleBadges);
 
 $("file").addEventListener("change", (e) => {
   const f = e.target.files[0];
   if (!f) return;
-  readHeader(f, (cols) => {
+  readCsvSample(f, (cols, rows) => {
     columns = cols;
-    clearSelect($("target"), columns);
-    clearSelect($("sensitive"), columns);
+    schemaSuggestions = detectSchema(cols, rows);
+    const tSet = new Set(schemaSuggestions.target_candidates);
+    const sSet = new Set(schemaSuggestions.sensitive_candidates);
+    const exSet = new Set(schemaSuggestions.exclude_columns);
+
+    clearSelect($("target"), columns, undefined, tSet);
+    clearSelect($("sensitive"), columns, undefined, sSet);
     clearSelect($("pred"), columns);
     clearSelect($("score"), columns, "(none)");
-    const ex = $("exclude"); ex.innerHTML="";
+
+    const ex = $("exclude"); ex.replaceChildren();
     columns.forEach(c => {
-      const l=document.createElement("label"); l.style.display="flex"; l.style.alignItems="center"; l.style.gap="6px"; l.style.fontWeight="400";
-      l.innerHTML = `<input type="checkbox" value="${c.replace(/"/g,"&quot;")}"><span>${c}</span>`;
+      const l = document.createElement("label");
+      l.style.display = "flex"; l.style.alignItems = "center"; l.style.gap = "6px"; l.style.fontWeight = "400";
+      const inp = document.createElement("input");
+      inp.type = "checkbox"; inp.value = c;
+      if (exSet.has(c)) inp.checked = true;
+      const span = document.createElement("span");
+      span.textContent = c;
+      l.append(inp, span);
+      if (exSet.has(c)) {
+        const badge = document.createElement("span");
+        badge.className = "chip suggest";
+        badge.textContent = "auto-exclude";
+        badge.title = schemaSuggestions.reasons[c] || "High-cardinality or identifier column";
+        l.appendChild(badge);
+      }
       ex.appendChild(l);
     });
-    // sensible defaults for the adult/credit-style datasets
-    $("target").value = cols.includes("income") ? "income" : (cols.includes("target") ? "target" : cols[0]);
-    $("sensitive").value = cols.includes("sex") ? "sex" : (cols.includes("group") ? "group" : (cols[1]||cols[0]));
+
+    // Apply auto-detected defaults; fall back to column positions when unmatched.
+    if (schemaSuggestions.target) {
+      $("target").value = schemaSuggestions.target;
+    } else {
+      $("target").value = cols.includes("income") ? "income" : (cols.includes("target") ? "target" : (cols[0] || ""));
+    }
+    if (schemaSuggestions.sensitive) {
+      $("sensitive").value = schemaSuggestions.sensitive;
+    } else {
+      $("sensitive").value = cols.includes("sex") ? "sex" : (cols.includes("group") ? "group" : (cols[1] || cols[0] || ""));
+    }
     if (cols.includes("y_pred")) $("pred").value = "y_pred";
+    updateRoleBadges();
+
+    const parts = [];
+    if (schemaSuggestions.target) parts.push(`target: ${schemaSuggestions.target}`);
+    if (schemaSuggestions.sensitive) parts.push(`sensitive: ${schemaSuggestions.sensitive}`);
+    if (schemaSuggestions.exclude_columns.length) parts.push(`exclude: ${schemaSuggestions.exclude_columns.join(", ")}`);
+    const hint = $("schema-hint");
+    if (parts.length) {
+      hint.textContent = `Auto-suggested from sample (${rows.length} row(s)) — ${parts.join(" · ")}. Review before running.`;
+      hint.style.display = "";
+    } else {
+      hint.style.display = "none";
+      hint.textContent = "";
+    }
+
     $("run-btn").disabled = columns.length === 0;
     $("fileinfo").textContent = f.name + " — " + columns.length + " column(s)";
     $("upload-err").style.display = "none";
