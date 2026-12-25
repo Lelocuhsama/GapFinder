@@ -497,3 +497,72 @@ class TestRunAuditCLI:
         assert payload["has_high_gap"] is expected_high
         assert payload["flags"] == flags_on_disk.get("flags", [])
         assert code == (2 if expected_high else 0)
+
+
+class TestPipelineCache:
+    @pytest.fixture
+    def offline_env(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(config, "OUTPUTS_ROOT", tmp_path / "outputs")
+        monkeypatch.delenv("NEBIUS_API_KEY", raising=False)
+        monkeypatch.setenv("SANDBOX_MODE", "local")
+
+    def test_cache_key_deterministic_and_ignores_thresholds(self):
+        data = b"a,b,target,group\n1,2,0,A\n"
+        cfg1 = {"mode": "train", "target_col": "target", "sensitive_col": "group",
+                "exclude_columns": ["b", "a"], "thresholds": {"high": 0.10}}
+        cfg2 = {"mode": "train", "target_col": "target", "sensitive_col": "group",
+                "exclude_columns": ["a", "b"], "thresholds": {"high": 0.25}}
+        cfg3 = {"mode": "train", "target_col": "target", "sensitive_col": "group",
+                "exclude_columns": ["a"]}
+        assert pipeline.compute_cache_key(data, cfg1) == pipeline.compute_cache_key(data, cfg2)
+        assert pipeline.compute_cache_key(data, cfg1) != pipeline.compute_cache_key(data, cfg3)
+        assert pipeline.compute_cache_key(data + b" ", cfg1) != pipeline.compute_cache_key(data, cfg1)
+
+    def test_cache_hit_miss_and_no_cache_flag(self, offline_env, tmp_path, monkeypatch):
+        from scripts import run_audit as cli
+        from tests.make_synthetic import make_synthetic
+
+        csv_path = tmp_path / "syn.csv"
+        make_synthetic(n_rows=400, seed=42).to_csv(csv_path, index=False)
+        cfg = {"mode": "train", "target_col": "target", "sensitive_col": "group"}
+
+        # First run: cache miss -> profile and baseline execute normally.
+        first = pipeline.run_audit(csv_path, cfg, run_id="cache_r1")
+        assert first.ok, first.error
+        sources_1 = {s["step"]: s["source"] for s in first.steps}
+        assert sources_1["profile"] != "cache"
+        assert sources_1["baseline"] != "cache"
+
+        # Second run with updated threshold: cache hit -> profile & baseline served from cache.
+        cfg_thresh = {**cfg, "thresholds": {"high": 0.05}}
+        second = pipeline.run_audit(csv_path, cfg_thresh, run_id="cache_r2")
+        assert second.ok, second.error
+        sources_2 = {s["step"]: s["source"] for s in second.steps}
+        assert sources_2["profile"] == "cache"
+        assert sources_2["baseline"] == "cache"
+        assert sources_2["group_metrics"] != "cache"
+
+        # Modified dataset -> cache miss.
+        csv_path2 = tmp_path / "syn2.csv"
+        make_synthetic(n_rows=400, seed=99).to_csv(csv_path2, index=False)
+        third = pipeline.run_audit(csv_path2, cfg, run_id="cache_r3")
+        assert third.ok, third.error
+        sources_3 = {s["step"]: s["source"] for s in third.steps}
+        assert sources_3["profile"] != "cache"
+        assert sources_3["baseline"] != "cache"
+
+        # --no-cache CLI flag forces use_cache=False.
+        seen_use_cache = []
+        orig_run_audit = cli.pipeline.run_audit
+
+        def spy_run_audit(*args, **kwargs):
+            seen_use_cache.append(kwargs.get("use_cache"))
+            return orig_run_audit(*args, **kwargs)
+
+        monkeypatch.setattr(cli.pipeline, "run_audit", spy_run_audit)
+        code = cli.main([
+            str(csv_path), "--target", "target", "--sensitive", "group",
+            "--run-id", "cli_nocache", "--no-cache",
+        ])
+        assert code == 0
+        assert seen_use_cache == [False]

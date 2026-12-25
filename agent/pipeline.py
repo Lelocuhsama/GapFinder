@@ -13,6 +13,7 @@ Mode B (bring your own predictions) is handled by the planner: the plan swaps
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -156,6 +157,73 @@ def _read_bytes(path: Path) -> bytes:
     return path.read_bytes()
 
 
+_CACHEABLE_STEPS = {
+    "profile": ("profile.json",),
+    "baseline": ("model_metrics.json", "predictions.csv"),
+}
+
+
+def compute_cache_key(data_bytes: bytes, cfg: dict) -> str:
+    """Compute a deterministic SHA-256 key over dataset bytes and relevant config fields."""
+    mode = (cfg.get("mode") or "train").strip().lower()
+    relevant = {
+        "mode": mode,
+        "target_col": cfg.get("target_col"),
+        "sensitive_col": cfg.get("sensitive_col"),
+        "exclude_columns": sorted(str(c) for c in (cfg.get("exclude_columns") or [])),
+    }
+    if mode == "predictions":
+        relevant["pred_col"] = cfg.get("pred_col")
+        relevant["score_col"] = cfg.get("score_col")
+        relevant["positive_label"] = cfg.get("positive_label")
+
+    hasher = hashlib.sha256()
+    hasher.update(len(data_bytes).to_bytes(8, "big"))
+    hasher.update(data_bytes)
+    cfg_bytes = json.dumps(relevant, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    hasher.update(len(cfg_bytes).to_bytes(8, "big"))
+    hasher.update(cfg_bytes)
+    return hasher.hexdigest()
+
+
+def _cache_dir(cache_key: str, step: str) -> Path:
+    return config.OUTPUTS_ROOT / ".cache" / cache_key / step
+
+
+def _load_cached_step(cache_key: str, step: str) -> dict[str, bytes] | None:
+    expected = _CACHEABLE_STEPS.get(step)
+    if not expected:
+        return None
+    step_dir = _cache_dir(cache_key, step)
+    if not step_dir.is_dir():
+        return None
+    loaded: dict[str, bytes] = {}
+    for filename in expected:
+        fpath = step_dir / filename
+        if not fpath.is_file():
+            return None
+        raw = fpath.read_bytes()
+        if filename.endswith(".json"):
+            try:
+                json.loads(raw.decode("utf-8"))
+            except Exception:
+                return None
+        elif not raw:
+            return None
+        loaded[filename] = raw
+    return loaded
+
+
+def _save_cached_step(cache_key: str, step: str, step_files: dict[str, bytes]) -> None:
+    expected = _CACHEABLE_STEPS.get(step)
+    if not expected or not all(name in step_files for name in expected):
+        return
+    step_dir = _cache_dir(cache_key, step)
+    step_dir.mkdir(parents=True, exist_ok=True)
+    for filename in expected:
+        (step_dir / filename).write_bytes(step_files[filename])
+
+
 def _run_one_step(step: str, data_ref: str, context: dict, sandbox_func,
                   template_mode: bool, on_attempt=None):
     """Execute a single plan step through the agent loop (or its template)."""
@@ -177,6 +245,7 @@ def run_audit(
     chat=None,
     save_inputs: bool = True,
     template_mode: bool | None = None,
+    use_cache: bool = True,
 ) -> RunResult:
     """Run a full audit on `csv_path` with `cfg`, writing to outputs/<run_id>/.
 
@@ -215,6 +284,7 @@ def run_audit(
     data_name = csv_path.name
     data_ref = f"/data/{data_name}"
     config_bytes = json.dumps(cfg, indent=2).encode("utf-8")
+    cache_key = compute_cache_key(data_bytes, cfg) if use_cache else None
 
     if save_inputs:
         shutil.copy2(csv_path, run_dir / f"input_{data_name}")
@@ -236,13 +306,20 @@ def run_audit(
 
     # ---- Step 1: profile ----
     emit({"type": "step_start", "step": "profile"})
-    profile_res = loop.run_step(
-        specs.profile_spec(data_ref),
-        {"run_id": rid, "files": files, "schema": initial_schema, "target": cfg.get("target_col", "?"),
-         "sensitive": cfg.get("sensitive_col", "?"), "excluded": []},
-        max_retries=3, sandbox_func=sandbox_func, use_template=template_mode,
-        on_attempt=emit_attempt,
-    )
+    cached_profile = _load_cached_step(cache_key, "profile") if cache_key else None
+    if cached_profile is not None:
+        profile_res = loop.StepResult("profile", True, "cache", files=cached_profile)
+    else:
+        profile_res = loop.run_step(
+            specs.profile_spec(data_ref),
+            {"run_id": rid, "files": files, "schema": initial_schema,
+             "target": cfg.get("target_col", "?"),
+             "sensitive": cfg.get("sensitive_col", "?"), "excluded": []},
+            max_retries=3, sandbox_func=sandbox_func, use_template=template_mode,
+            on_attempt=emit_attempt,
+        )
+        if profile_res.ok and cache_key and "profile.json" in profile_res.files:
+            _save_cached_step(cache_key, "profile", profile_res.files)
     emit({"type": "step_end", "step": "profile", "ok": profile_res.ok})
     steps_run.append({"step": "profile", "ok": profile_res.ok, "source": profile_res.source})
     if not profile_res.ok or "profile.json" not in profile_res.files:
@@ -289,13 +366,26 @@ def run_audit(
         if len(level) == 1:
             step = level[0]
             emit({"type": "step_start", "step": step})
-            results[step] = _run_one_step(step, data_ref, context, sandbox_func,
-                                          template_mode, emit_attempt)
+            cached = _load_cached_step(cache_key, step) if cache_key else None
+            if cached is not None:
+                results[step] = loop.StepResult(step, True, "cache", files=cached)
+            else:
+                res = _run_one_step(step, data_ref, context, sandbox_func,
+                                    template_mode, emit_attempt)
+                if res.ok and cache_key and step in _CACHEABLE_STEPS:
+                    _save_cached_step(cache_key, step, res.files)
+                results[step] = res
         else:
             def _work(s):
                 emit({"type": "step_start", "step": s})
-                return s, _run_one_step(s, data_ref, context, sandbox_func,
-                                        template_mode, emit_attempt)
+                cached = _load_cached_step(cache_key, s) if cache_key else None
+                if cached is not None:
+                    return s, loop.StepResult(s, True, "cache", files=cached)
+                res = _run_one_step(s, data_ref, context, sandbox_func,
+                                    template_mode, emit_attempt)
+                if res.ok and cache_key and s in _CACHEABLE_STEPS:
+                    _save_cached_step(cache_key, s, res.files)
+                return s, res
             with ThreadPoolExecutor(max_workers=len(level)) as pool:
                 futures = [pool.submit(_work, s) for s in level]
                 for fut in futures:

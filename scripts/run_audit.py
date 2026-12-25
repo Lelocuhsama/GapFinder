@@ -4,7 +4,8 @@ Usage:
     python scripts/run_audit.py <data.csv> --target income --sensitive sex \
         [--mode train|predictions] [--pred pred_col] [--score score_col] \
         [--positive_label yes] [--exclude fnlwgt native-country] \
-        [--run-id my_run] [--format summary|json|markdown] [--fail-on-high-gap]
+        [--run-id my_run] [--format summary|json|markdown] [--fail-on-high-gap] \
+        [--no-cache]
 
 Prints the report summary (default), machine-readable JSON, or full markdown
 to stdout. Exit codes: 0 = success, 1 = audit failure, 2 = HIGH severity gap
@@ -110,6 +111,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="exit with code 2 if flags.json contains any HIGH severity gap",
     )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="bypass the profile/baseline content-addressed cache",
+    )
     args = parser.parse_args(argv)
 
     cfg = {
@@ -123,7 +129,8 @@ def main(argv: list[str] | None = None) -> int:
                     "positive_label": args.positive_label})
 
     res = pipeline.run_audit(args.data, cfg, run_id=args.run_id,
-                             template_mode=not args.agentic)
+                             template_mode=not args.agentic,
+                             use_cache=not args.no_cache)
     if not res.ok:
         print(f"audit failed: {res.error}", file=sys.stderr)
         return 1
